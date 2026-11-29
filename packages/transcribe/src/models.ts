@@ -394,14 +394,32 @@ async function saveVerified(
         await reader.cancel().catch(() => undefined);
         throw new DownloadTooLargeError(label, maxBytes);
       }
-      hash.update(value);
-      try {
-        await fh.write(value);
-      } catch (err) {
-        // A disk error is not a dropped connection: say what really failed.
-        await reader.cancel().catch(() => undefined);
-        throw new ModelWriteError(label, dest, err);
+      // Write the entire chunk. FileHandle.write() may persist fewer bytes
+      // than requested without throwing, so loop until every byte is on disk.
+      let buf: Uint8Array = value;
+      while (buf.byteLength > 0) {
+        if (signal?.aborted) {
+          await reader.cancel().catch(() => undefined);
+          throw cancelled();
+        }
+        let bytesWritten: number;
+        try {
+          ({ bytesWritten } = await fh.write(buf));
+        } catch (err) {
+          // A disk error is not a dropped connection: say what really failed.
+          await reader.cancel().catch(() => undefined);
+          throw new ModelWriteError(label, dest, err);
+        }
+        if (bytesWritten <= 0 || !Number.isFinite(bytesWritten)) {
+          // A non-positive or non-finite count means the device is stuck and
+          // further writes will make no progress. Report it accurately.
+          await reader.cancel().catch(() => undefined);
+          throw new ModelWriteError(label, dest, new Error("write made no progress"));
+        }
+        buf = buf.subarray(bytesWritten);
       }
+      // Hash and progress are updated only after the full chunk is on disk.
+      hash.update(value);
       onBytes?.(value.byteLength);
     }
   } catch (err) {
